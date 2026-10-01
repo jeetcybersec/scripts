@@ -4,65 +4,98 @@
 # Categories: Passive Sub Recon | Active Sub Recon | Live Validation |
 #             Port Scan | URL Collection | JS Analysis | Vuln Scanners
 #
-# To ADD a new tool later: edit the matching *_TOOLS array below.
-#   - GO_TOOLS     : "toolname|go install path"
-#   - APT_TOOLS    : "toolname|apt package"
-#   - PIPX_TOOLS   : "toolname|pipx package"
-#   - GIT_TOOLS    : "toolname|repo_url|build_commands"
+# ADD a new tool later by editing the matching array:
+#   - *_GO    : "toolname|go install ..."
+#   - *_PIPX  : "toolname|pipx_package"
+#   - *_APT   : "toolname|apt_package"
 #
 
 set -uo pipefail
-# NOTE: no 'set -e' — we want the script to keep going even if one tool fails.
 
 # ---------- Colors ----------
-RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'; CYAN='\033[0;36m'; NC='\033[0m'
+RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
+CYAN='\033[0;36m'; MAGENTA='\033[0;35m'; NC='\033[0m'
+
 log()  { echo -e "${GREEN}[+]${NC} $1"; }
 warn() { echo -e "${YELLOW}[!]${NC} $1"; }
 err()  { echo -e "${RED}[x]${NC} $1"; }
 hdr()  { echo -e "\n${CYAN}=== $1 ===${NC}"; }
 
-# ---------- Global result tracking (for final summary) ----------
+# ---------- Global result tracking ----------
 declare -a OK_LIST=()
 declare -a FAIL_LIST=()
 
-# ---------- Retry wrapper: up to 3 attempts ----------
+# =====================================================================
+# Spinner (pipx-style braille dots)
+# =====================================================================
+SPINNER_FRAMES=('⠋' '⠙' '⠹' '⠸' '⠼' '⠴' '⠦' '⠧' '⠇' '⠏')
+SPINNER_PID=""
+
+start_spinner() {
+    local msg="$1"
+    # Hide cursor
+    printf '\033[?25l'
+    (
+        local i=0
+        while :; do
+            printf "\r${MAGENTA}${SPINNER_FRAMES[$i]}${NC} %s..." "$msg"
+            i=$(( (i + 1) % ${#SPINNER_FRAMES[@]} ))
+            sleep 0.08
+        done
+    ) &
+    SPINNER_PID=$!
+    disown "$SPINNER_PID" 2>/dev/null || true
+}
+
+stop_spinner() {
+    if [[ -n "$SPINNER_PID" ]]; then
+        kill "$SPINNER_PID" 2>/dev/null || true
+        wait "$SPINNER_PID" 2>/dev/null || true
+        SPINNER_PID=""
+    fi
+    # Clear line + show cursor
+    printf '\r\033[K\033[?25h'
+}
+
+# =====================================================================
+# Retry wrapper with spinner — up to 3 attempts
+# =====================================================================
 retry() {
     local desc="$1"; shift
     local attempt=1
+
     while (( attempt <= 3 )); do
+        start_spinner "$desc (attempt $attempt/3)"
         if eval "$@" >/dev/null 2>&1; then
-            log "  ✓ $desc"
+            stop_spinner
+            log "✓ $desc"
             OK_LIST+=("$desc")
             return 0
         fi
-        warn "  attempt $attempt/3 failed: $desc"
+        stop_spinner
+        warn "attempt $attempt/3 failed: $desc"
         attempt=$(( attempt + 1 ))
-        sleep 2
+        sleep 1
     done
-    err "  ✗ FAILED after 3 attempts: $desc"
+
+    err "✗ FAILED after 3 attempts: $desc"
     FAIL_LIST+=("$desc")
     return 1
 }
 
-# ---------- Check if a binary already exists ----------
-is_installed() {
-    command -v "$1" >/dev/null 2>&1
-}
+is_installed() { command -v "$1" >/dev/null 2>&1; }
 
 # =====================================================================
-# 0. Prerequisites: Go + pipx
+# 0. Prerequisites
 # =====================================================================
 hdr "Checking prerequisites (Go, pipx, jq)"
 
-# --- Go ---
 if ! command -v go >/dev/null 2>&1; then
-    log "Go not found. Installing golang via apt..."
     retry "golang" "sudo apt install -y golang"
 else
-    log "Go already installed: $(go version)"
+    log "Go already installed: $(go version 2>/dev/null | awk '{print $3}')"
 fi
 
-# Add Go bin to PATH in ~/.zshrc (only once)
 GO_PATH_LINE='export PATH="$PATH:$(go env GOPATH)/bin"'
 if ! grep -qF 'go env GOPATH' "$HOME/.zshrc" 2>/dev/null; then
     log "Adding Go bin to ~/.zshrc"
@@ -70,9 +103,7 @@ if ! grep -qF 'go env GOPATH' "$HOME/.zshrc" 2>/dev/null; then
 fi
 export PATH="$PATH:$(go env GOPATH 2>/dev/null)/bin"
 
-# --- pipx ---
 if ! command -v pipx >/dev/null 2>&1; then
-    log "pipx not found. Installing..."
     retry "pipx" "sudo apt install -y pipx"
     pipx ensurepath >/dev/null 2>&1 || true
 else
@@ -80,7 +111,6 @@ else
 fi
 export PATH="$HOME/.local/bin:$PATH"
 
-# --- jq ---
 if ! command -v jq >/dev/null 2>&1; then
     retry "jq" "sudo apt install -y jq"
 else
@@ -88,11 +118,10 @@ else
 fi
 
 # =====================================================================
-# Tool definitions — EDIT HERE to add/remove tools
+# Tool lists — EDIT HERE to add/remove tools
 # Format: "display_name|install_args"
 # =====================================================================
 
-# ---- Passive Subdomain Recon (Go) ----
 PASSIVE_GO=(
     "anew|go install -v github.com/tomnomnom/anew@latest"
     "subfaster|go install -v github.com/melvinsh/subfaster/v2/cmd/subfaster@latest"
@@ -100,41 +129,20 @@ PASSIVE_GO=(
     "assetfinder|go install github.com/tomnomnom/assetfinder@latest"
     "chaos|go install -v github.com/projectdiscovery/chaos-client/cmd/chaos@latest"
 )
+PASSIVE_PIPX=( "subdominator|subdominator" )
 
-# ---- Passive Subdomain Recon (pipx) ----
-PASSIVE_PIPX=(
-    "subdominator|subdominator"
-)
+ACTIVE_PIPX=( "subcat|subcat" )
+ACTIVE_GO=( "puredns|go install github.com/d3mondev/puredns/v2@latest" )
 
-# ---- Active Subdomain Recon ----
-ACTIVE_PIPX=(
-    "subcat|subcat"
-)
-ACTIVE_GO=(
-    "puredns|go install github.com/d3mondev/puredns/v2@latest"
-)
+LIVE_APT=( "httpx-toolkit|httpx-toolkit" )
 
-# ---- Live Validation (apt) ----
-LIVE_APT=(
-    "httpx-toolkit|httpx-toolkit"
-)
-
-# ---- Port Scan ----
-PORT_APT=(
-    "nmap|nmap"
-    "libpcap-dev|libpcap-dev"
-)
+PORT_APT=( "nmap|nmap" "libpcap-dev|libpcap-dev" )
 PORT_GO=(
     "naabu|go install -v github.com/projectdiscovery/naabu/v2/cmd/naabu@latest"
     "dnsx|go install -v github.com/projectdiscovery/dnsx/cmd/dnsx@latest"
 )
 
-# ---- URL Collection & Analysis ----
-URL_PIPX=(
-    "uro|uro"
-    "waymore|waymore"
-    "arjun|arjun"
-)
+URL_PIPX=( "uro|uro" "waymore|waymore" "arjun|arjun" )
 URL_GO=(
     "gau|go install github.com/lc/gau/v2/cmd/gau@latest"
     "waybackurls|go install github.com/tomnomnom/waybackurls@latest"
@@ -143,17 +151,13 @@ URL_GO=(
     "qsreplace|go install github.com/tomnomnom/qsreplace@latest"
     "katana|go install github.com/projectdiscovery/katana/cmd/katana@latest"
 )
-URL_APT=(
-    "paramspider|paramspider"
-)
+URL_APT=( "paramspider|paramspider" )
 
-# ---- JS File Analysis ----
 JS_GO=(
     "subjs|go install github.com/lc/subjs@latest"
     "mantra|go install github.com/brosck/mantra@latest"
 )
 
-# ---- Vuln Scanners ----
 VULN_GO=(
     "gf|go install github.com/tomnomnom/gf@latest"
     "dalfox|go install github.com/hahwul/dalfox/v2@latest"
@@ -164,14 +168,13 @@ VULN_GO=(
 # =====================================================================
 # Installer helpers
 # =====================================================================
-
 install_go_list() {
     local -n arr=$1
     for entry in "${arr[@]}"; do
         local name="${entry%%|*}"
         local cmd="${entry#*|}"
         if is_installed "$name"; then
-            log "  ⊘ $name already installed — skipping"
+            log "⊘ $name already installed — skipping"
             continue
         fi
         retry "$name" "$cmd"
@@ -184,7 +187,7 @@ install_pipx_list() {
         local name="${entry%%|*}"
         local pkg="${entry#*|}"
         if is_installed "$name"; then
-            log "  ⊘ $name already installed — skipping"
+            log "⊘ $name already installed — skipping"
             continue
         fi
         retry "$name" "pipx install $pkg"
@@ -197,7 +200,7 @@ install_apt_list() {
         local name="${entry%%|*}"
         local pkg="${entry#*|}"
         if dpkg -s "$pkg" >/dev/null 2>&1; then
-            log "  ⊘ $pkg already installed — skipping"
+            log "⊘ $pkg already installed — skipping"
             continue
         fi
         retry "$name" "sudo apt install -y $pkg"
@@ -207,7 +210,6 @@ install_apt_list() {
 # =====================================================================
 # Run installs by category
 # =====================================================================
-
 hdr "Passive Subdomain Recon"
 install_go_list PASSIVE_GO
 install_pipx_list PASSIVE_PIPX
@@ -235,19 +237,19 @@ hdr "Vuln Scanners"
 install_go_list VULN_GO
 
 # =====================================================================
-# Special: gf patterns (not a binary — clones patterns into ~/.gf)
+# GF patterns
 # =====================================================================
 hdr "GF Patterns"
 mkdir -p "$HOME/.gf"
 if [[ ! -d "$HOME/.gf/Gf-Patterns" ]]; then
-    retry "Gf-Patterns clone" \
+    retry "Gf-Patterns" \
         "git clone https://github.com/1ndianl33t/Gf-Patterns.git $HOME/.gf/Gf-Patterns && cp $HOME/.gf/Gf-Patterns/*.json $HOME/.gf/ 2>/dev/null || true"
 else
-    log "  ⊘ Gf-Patterns already present"
+    log "⊘ Gf-Patterns already present"
 fi
 
 # =====================================================================
-# Special: urldedupe (git + cmake build)
+# urldedupe (git + cmake)
 # =====================================================================
 hdr "urldedupe (git + cmake)"
 if ! is_installed urldedupe; then
@@ -258,11 +260,37 @@ if ! is_installed urldedupe; then
     retry "urldedupe build" \
         "cd $HOME/tools/urldedupe && cmake CMakeLists.txt && make && sudo cp urldedupe /usr/local/bin/"
 else
-    log "  ⊘ urldedupe already installed"
+    log "⊘ urldedupe already installed"
 fi
 
 # =====================================================================
-# Final Summary
+# Special: nuclei (remove Kali apt version, install latest via Go)
+# =====================================================================
+hdr "nuclei (force latest Go build)"
+
+NUCLEI_PATH="$(command -v nuclei 2>/dev/null || true)"
+
+if [[ -n "$NUCLEI_PATH" ]]; then
+    if [[ "$NUCLEI_PATH" == "/usr/bin/nuclei" ]]; then
+        warn "Found Kali apt nuclei at $NUCLEI_PATH — removing..."
+        if sudo rm -f /usr/bin/nuclei; then
+            log "✓ removed /usr/bin/nuclei"
+        else
+            err "✗ failed to remove /usr/bin/nuclei"
+        fi
+    else
+        log "⊘ nuclei already installed via Go at $NUCLEI_PATH — skipping"
+        OK_LIST+=("nuclei (existing Go build)")
+    fi
+fi
+
+# (Re-check after removal — install only if still missing)
+if ! command -v nuclei >/dev/null 2>&1; then
+    retry "nuclei" "go install -v github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest"
+fi
+
+# =====================================================================
+# Summary
 # =====================================================================
 hdr "SUMMARY"
 echo -e "${GREEN}Installed / verified (${#OK_LIST[@]}):${NC}"
@@ -277,10 +305,5 @@ else
 fi
 
 echo
-log "Done. Reload your shell to pick up PATH changes:"
+log "Done. Reload your shell:"
 echo "    source ~/.zshrc"
-echo
-warn "Notes:"
-echo "  - 'paramspider' may not exist in Kali apt — check the FAILED list above."
-echo "  - 'kxss' installs the binary named 'kxss' (repo is Emoe/kxss)."
-echo "  - For naabu, libpcap-dev must be installed first — script handles order."
